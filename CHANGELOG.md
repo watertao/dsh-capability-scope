@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-14
+
+### Added
+
+- Support for DSH **0.3.x** (tested on `0.3.0-rc.1`) while keeping backward
+  compatibility with DSH 0.2.x (`engines.dsh` and `peerDependencies` widened to
+  `>=0.2.0-rc.2 <0.4.0-0`).
+- Discovery of MCP servers managed by `@deepseek-ai/dsh-mcp-manager`
+  (`ctx.mcpManager.list()`) and `@deepseek-ai/dsh-mcp-manager/server` rows
+  (including disabled rows), alongside standalone `@deepseek-ai/dsh-mcp-client`
+  rows.
+- Hot-attachment to already-running sessions via `ctx.agents.list()` when the
+  plugin activates or reloads without a restart (without switching their preset),
+  plus clean teardown of restrictions, guards, and shadows on plugin unload.
+- Package `./icon` export in `package.json` matching current DSH bundle metadata
+  conventions.
+
+### Changed
+
+- Replaced removed `ctx.tools.schemas()` calls (removed in DSH 0.2.3-alpha.2 /
+  0.3.0 with root tool registries) with a layered lookup:
+  `ctx.tools.registrations.getAll()` (covering both Native and PTC roots), then
+  `ctx.tools.getAll()`, then legacy `ctx.tools.schemas()`.
+- Prefer `agentPresets.presetForSession()` and `agents.turnBoundaryOf()` over
+  the deprecated `sessionProjections.stateOf()` API (with fallback for 0.2.x),
+  avoiding deprecation warnings in DSH 0.3.0.
+- Declared `auth: 'required'` on `/dsh-capability-scope/*` and enforced owner
+  peer access (`peer.principal.kind === 'owner'`, returning `403` to non-owner
+  peers such as LiveShare viewers).
+- Also read tool definitions from the session preset's standing scope so hidden
+  preset tools keep their descriptions in the panel.
+
 ## [1.0.3] - 2026-11-22
 
 ### Fixed
@@ -58,6 +90,7 @@ First public release.
   `MCP` and `Skill` placeholders with a loading spinner instead of nothing, so
   the row no longer jumps when the counts arrive.
 
+[1.1.0]: https://github.com/watertao/dsh-capability-scope/releases/tag/v1.1.0
 [1.0.3]: https://github.com/watertao/dsh-capability-scope/releases/tag/v1.0.3
 [1.0.2]: https://github.com/watertao/dsh-capability-scope/releases/tag/v1.0.2
 [1.0.1]: https://github.com/watertao/dsh-capability-scope/releases/tag/v1.0.1
