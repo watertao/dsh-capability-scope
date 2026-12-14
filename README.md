@@ -8,7 +8,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-capability-scope.svg)](https://www.npmjs.com/package/dsh-capability-scope)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-0.2.x-2563eb.svg)](#compatibility)
+[![DSH](https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x-2563eb.svg)](#compatibility)
 
 </div>
 
@@ -18,7 +18,7 @@ A profile tends to carry many MCP servers and skills, while a given project or s
 
 ## Features
 
-- **MCP server switches**: every MCP server from the profile and the current agent preset, with connection state and origin. A switched-off server's tools are hidden from the session, calls to them are refused, and its instructions leave the system prompt. It only subtracts: the server process keeps running and other sessions are unaffected.
+- **MCP server switches**: every MCP server from the profile (both standalone `@deepseek-ai/dsh-mcp-client` rows and servers managed by `ctx.mcpManager` / `@deepseek-ai/dsh-mcp-manager/server`) and the current agent preset, with connection state and origin. A switched-off server's tools are hidden from the session (in both Native and PTC modes), calls to them are refused, and its instructions leave the system prompt. It only subtracts: the server process keeps running and other sessions are unaffected.
 - **MCP tool filter**: drill into a server and tick the tools to keep. Until you do, the server's own `toolFilter` config applies. Tools the server adds later stay hidden until ticked.
 - **Skill switches**: a switched-off skill leaves the model's skill catalog, the `skill` tool, and the composer's `/` menu, for this session only. The panel shows each skill's source (such as `project-dsh`, `user-dsh`, `bundled`), description, and folder.
 - **Per-workspace memory**: every panel change is remembered as that directory's default, and the next session opened there starts the same way.
@@ -33,14 +33,14 @@ A profile tends to carry many MCP servers and skills, while a given project or s
 
 ## Install
 
-Requires DSH 0.2.x with the Web or Desktop profile. The command installs the
+Requires DSH 0.2.x or 0.3.x with the Web or Desktop profile. The command installs the
 package from npm:
 
 ```sh
 dsh plugin --profile web add dsh-capability-scope
 ```
 
-Restart DSH. The `MCP` and `Skill` buttons appear at the bottom of the composer, to the right of the permission control. For Desktop, use `--profile desktop`.
+Restart DSH (or let HMR activate it in place — running sessions attach automatically on load). The `MCP` and `Skill` buttons appear at the bottom of the composer, to the right of the permission control. For Desktop, use `--profile desktop`.
 
 Profiles without a Web UI (such as headless) can install it too: there is no panel, but directory memory and `defaultOff` still apply.
 
@@ -118,16 +118,25 @@ A few rules:
 | Memory | `.capability-scope.json` in the profile directory: per directory, the preset, off lists, tool allow-lists, and the description, folder, and source of switched-off skills (which the session's own view can no longer show) |
 
 The panel reads with `GET /dsh-capability-scope/session?id=<sessionId>` and writes with `POST /dsh-capability-scope/session` (body: `id` plus one of `mcpOff` / `skillsOff` / `filter`).
+The route requires authentication (`auth: 'required'`) and allows only owner peers (returning `403` to non-owner peers such as LiveShare viewers).
 
 ## Compatibility
 
-Developed and tested on DSH **0.2.0-rc.2** and **0.2.2-rc.2**. `peerDependencies` declares `>=0.2.0-rc.2 <0.3.0-0`, so `dsh plugin add` refuses other runtimes. Node.js ≥ 20.
+Developed and tested on DSH **0.2.0-rc.2**, **0.2.2-rc.2**, and **0.3.0-rc.1**. Both `engines.dsh` and `peerDependencies` declare `>=0.2.0-rc.2 <0.4.0-0` (DSH 0.3.0 evaluates `engines.dsh` first), so `dsh plugin add` refuses unsupported runtimes. Plugin code itself has zero runtime dependencies and supports Node.js ≥ 20 (DSH 0.3.0 itself requires Node.js 24.22.3+ or 26.13.1+).
 
-The browser half positions its panel with CSS anchor positioning (`anchor-name` / `position-anchor` / `anchor()`), not with the platform's JavaScript placement hook, so the same bundle runs on both lines: DSH 0.2.2 removed `useAnchoredPosition` from `@deepseek-ai/dsh-client-ui-primitives`.
+### Notes on DSH 0.2.x → 0.3.0 changes
 
-The plugin reads several host internals: `agentPresets.definitions` (preset MCP rows and scope), `agentPresets.serviceFor / composedPreset / select / defaultId`, `ctx.tools.schemas / restrict / guard`, `skills.register / snapshot`, `sessionProjections.stateOf`, and `mcpResources.layers`. When they change, it degrades instead of failing to mount:
+- **Root tool registries (`ctx.tools.schemas()` removed in 0.2.3-alpha.2 / 0.3.0)**: DSH 0.3.0 replaced `ctx.tools.schemas()` with `ctx.tools.getAll()` backed by Native or PTC root registries. Because a PTC root's `getAll()` exposes only `run_code`, this plugin prefers `ctx.tools.registrations.getAll()` (the scoped registrations fed into both Native and PTC roots), falling back to `ctx.tools.getAll()` and finally `ctx.tools.schemas()` on 0.2.x.
+- **MCP Manager (`@deepseek-ai/dsh-mcp-manager`)**: in addition to standalone `@deepseek-ai/dsh-mcp-client` rows, the server roster now reads `ctx.mcpManager.list()` (covering Servers configured in Settings / Connectors and active `@deepseek-ai/dsh-mcp-manager/server` rows) plus disabled server rows in the Loader tree.
+- **Session projections**: reads `agentPresets.presetForSession()` and `agents.turnBoundaryOf()` when available, avoiding the deprecated `sessionProjections.stateOf()` warning in DSH 0.3.0 while falling back cleanly on 0.2.x.
+- **Route authentication & LiveShare safety**: `/dsh-capability-scope/*` declares `auth: 'required'` and requires an `owner` peer.
+- **React 19, dynamic UI packages, and list slot item roots**: the browser half uses no removed React 18 APIs, relies on CSS anchor positioning (`anchor-name` / `position-anchor` / `anchor()`, introduced after DSH 0.2.2 removed `useAnchoredPosition`), and uses only self-owned classes unaffected by `[data-slot-item]` wrappers, so the same bundle works across 0.2.x and 0.3.x.
+- **Hot reload & live sessions**: when enabled or hot-reloaded in a running host, the plugin attaches to already-live sessions from `ctx.agents.list()` (without switching their preset) and removes its restrictions, guards, and shadows cleanly on unload.
+
+The plugin reads several host internals: `ctx.tools.registrations` (for PTC tool discovery), `agentPresets.definitions` (preset MCP rows and scope), `agentPresets.serviceFor / composedPreset / presetForSession / select / defaultId`, `ctx.tools.getAll / schemas / restrict / guard`, `mcpManager.list`, `agents.list / turnBoundaryOf`, `skills.register / snapshot`, `sessionProjections.getProjections / stateOf`, and `mcpResources.layers`. When they change, it degrades instead of failing to mount:
 
 - `definitions` unreadable: preset servers show as `unlisted` without connection state; tools are still attributed by name.
+- `ctx.tools.registrations` unreadable under a PTC root: falls back to `ctx.tools.getAll()`, where MCP bindings hidden behind `run_code` cannot be enumerated until registered visibly.
 - The host stops dropping the skill cache on `agent-preset/selected`: skill switches still apply, but the `/` menu updates only in a new session.
 
 ## Development

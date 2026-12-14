@@ -33,7 +33,18 @@ function deferred() {
   return { promise, resolve }
 }
 
-function createHarness({ config = {}, profileServers = [], presets = {}, globalSkills = [], presetSkills = {}, profile } = {}) {
+function createHarness({
+  config = {},
+  profileServers = [],
+  presets = {},
+  globalSkills = [],
+  presetSkills = {},
+  profile,
+  toolsMode = 'legacy',
+  managedServers = null,
+  modernProjections = false,
+  existingAgents = [],
+} = {}) {
   const profileDir = profile ?? mkdtempSync(join(tmpdir(), 'dcs-profile-'))
   const rootTools = new Set()
   const presetTools = new Map(Object.keys(presets).map((id) => [id, new Set()]))
@@ -52,7 +63,11 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
   const projections = new Map()
   const agentSkillLayers = new Map()
   const inherited = (agent) => [...rootTools, ...(presetTools.get(agentPreset.get(agent)) ?? [])]
-  const visibleTo = (agent) => inherited(agent).filter((toolName) => !(restrictions.get(agent)?.has(toolName)))
+  const visibleTo = (scope) => {
+    if (scope === undefined) return [...rootTools]
+    if (presetKeys.has(scope)) return [...rootTools, ...(presetTools.get(presetKeys.get(scope)) ?? [])]
+    return inherited(scope).filter((toolName) => !(restrictions.get(scope)?.has(toolName)))
+  }
 
   // Preset standing-scope keys, as the real definitions' generation.mount.key.
   const presetKeys = new Map()
@@ -120,6 +135,8 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
       .filter((text) => text !== '')
   }
   const selected = []
+  const liveAgents = []
+  const pluginDisposers = []
   const services = {
     loader: { entries: () => profileServers.map((serverName) => (typeof serverName === 'string'
       ? { options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName } }, fiber: { state: 2 } }
@@ -128,6 +145,7 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
       definitions,
       defaultId: 'standard',
       composedPreset: (agentCtx) => agentPreset.get(agentCtx.owner),
+      ...(modernProjections ? { presetForSession: (session) => projections.get(session.id)?.agentPreset ?? null } : {}),
       serviceFor: (agent, serviceName) => (serviceName === 'skills' && agentPreset.get(agent) === 'mp-tools' ? skillsService : undefined),
       select: async (agent, id) => {
         agentPreset.set(agent, id)
@@ -138,25 +156,52 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
         return id
       },
     },
-    sessionProjections: { stateOf: (session, key) => projections.get(session.id)?.[key] },
+    ...(modernProjections ? {
+      agents: {
+        list: () => [...liveAgents],
+        turnBoundaryOf: (session) => projections.get(session.id)?.turnBoundary,
+      },
+      sessionProjections: {
+        stateOf: () => { throw new Error('deprecated sessionProjections.stateOf must not be called on DSH 0.3.0') },
+      },
+    } : {
+      agents: { list: () => [...liveAgents] },
+      sessionProjections: { stateOf: (session, key) => projections.get(session.id)?.[key] },
+    }),
+    ...(managedServers !== null ? { mcpManager: { list: () => managedServers } } : {}),
     skills: skillsService,
     mcpResources: { layers: { merge: (scope) => new Map(resourceServers(scope).map((serverName) => [serverName, {}])) } },
   }
+
+  const toDefs = (names) => names.map((toolName) => ({ name: toolName, description: `about ${toolName}` }))
+  const toolsApi = toolsMode === 'native'
+    ? { getAll: (scope) => toDefs(visibleTo(scope)) }
+    : toolsMode === 'ptc'
+      ? {
+          getAll: () => [{ name: 'run_code', description: 'run TypeScript program' }],
+          registrations: { getAll: (scope) => toDefs(visibleTo(scope)) },
+        }
+      : { schemas: (scope) => toDefs(visibleTo(scope)) }
 
   // Events the plugin emits itself, in order.
   const emitted = []
   const ctx = {
     baseUrl: pathToFileURL(profileDir).href + '/',
     logger: { info() {}, warn() {}, error() {} },
-    tools: { schemas: (scope) => (scope === undefined ? [...rootTools] : visibleTo(scope)).map((toolName) => ({ name: toolName, description: `about ${toolName}` })) },
+    tools: toolsApi,
     reflect: { get: (serviceName) => services[serviceName] },
     on,
     emit: (event, ...args) => { emitted.push([event, ...args]); emit(event, ...args) },
-    effect: (callback) => { const dispose = callback(); return () => dispose?.() },
+    effect: (callback) => {
+      const dispose = callback()
+      const wrapped = () => dispose?.()
+      pluginDisposers.push(wrapped)
+      return wrapped
+    },
     inject: (_deps, callback) => callback({ ...ctx, webServer: { register: (route) => { routes.push(route); return () => {} } } }),
   }
 
-  const createAgent = (id, { preset = 'standard', cwd = WS, header = {}, turns = 0, creating } = {}) => {
+  const buildAgent = (id, { preset = 'standard', cwd = WS, header = {}, turns = 0, creating } = {}) => {
     // `creating` holds the host's creation transaction open until it resolves.
     const agent = { id, session: { id, header: { cwd, agentPreset: preset, ...header } }, whenIdle: () => creating ?? Promise.resolve() }
     agentPreset.set(agent, preset)
@@ -165,17 +210,30 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
     agentSkillLayers.set(agent, layer)
     agentSections.set(agent, new Map())
     const disposers = []
+    liveAgents.push(agent)
     agent.ctx = {
       owner: agent,
       get(serviceName) {
         const service = { skills: skillsService, systemPrompt: systemPromptService }[serviceName]
         return service === undefined ? undefined : Object.assign(Object.create(service), { ctx: this })
       },
-      effect: (callback) => { disposers.push(callback()) },
+      effect: (callback) => {
+        const dispose = callback()
+        let ran = false
+        const wrapped = () => {
+          if (ran) return
+          ran = true
+          dispose?.()
+        }
+        disposers.push(wrapped)
+        return wrapped
+      },
       tools: {
         restrict: ({ deny }) => {
-          const available = new Set(inherited(agent))
-          for (const toolName of deny) if (!available.has(toolName)) throw new Error(`unknown tool ${toolName}`)
+          if (toolsMode === 'legacy') {
+            const available = new Set(inherited(agent))
+            for (const toolName of deny) if (!available.has(toolName)) throw new Error(`unknown tool ${toolName}`)
+          }
           const set = new Set(deny)
           restrictions.set(agent, set)
           emit('tools/change')
@@ -187,23 +245,39 @@ function createHarness({ config = {}, profileServers = [], presets = {}, globalS
         guard: (fn) => { guards.set(agent, fn); return () => guards.delete(agent) },
       },
     }
-    emit('agent/created', { agent })
-    return { agent, dispose: () => disposers.forEach((dispose) => dispose?.()), catalog: async () => (await skillsService.snapshot({ scope: agent })).skills.filter((skill) => skill.invocation?.modelInvocable !== false).map((skill) => skill.name).sort() }
+    return {
+      agent,
+      dispose: () => {
+        const index = liveAgents.indexOf(agent)
+        if (index !== -1) liveAgents.splice(index, 1)
+        disposers.forEach((dispose) => dispose?.())
+      },
+      catalog: async () => (await skillsService.snapshot({ scope: agent })).skills.filter((skill) => skill.invocation?.modelInvocable !== false).map((skill) => skill.name).sort(),
+    }
   }
 
-  const call = async (method, path, body) => {
+  const createAgent = (id, options = {}) => {
+    const handle = buildAgent(id, options)
+    emit('agent/created', { agent: handle.agent })
+    return handle
+  }
+
+  const preExisting = existingAgents.map(([id, options]) => buildAgent(id, options))
+
+  const call = async (method, path, body, peer) => {
     let status
     let payload
     const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
     req.method = method
     req.url = path
-    await routes[0].handler(req, { writeHead: (code) => { status = code }, end: (buffer) => { payload = JSON.parse(buffer.toString('utf8')) } })
+    await routes[0].handler(req, { writeHead: (code) => { status = code }, end: (buffer) => { payload = JSON.parse(buffer.toString('utf8')) } }, peer)
     return { status, payload }
   }
 
   apply(ctx, { echoToConsole: false, ...config })
   return {
-    profileDir, createAgent, call, visibleTo, guards, selected, emit, emitted, assemble, services,
+    profileDir, createAgent, preExisting, routes, call, visibleTo, guards, selected, emit, emitted, assemble, services,
+    disposePlugin: () => pluginDisposers.forEach((dispose) => dispose()),
     memory: () => JSON.parse(readFileSync(join(profileDir, '.capability-scope.json'), 'utf8')),
     addRootTool: (toolName) => { rootTools.add(toolName); emit('tools/change') },
     addPresetTool: (presetId, toolName) => { presetTools.get(presetId).add(toolName); emit('tools/change') },
@@ -587,6 +661,126 @@ test('invalid config fails at load', () => {
   assert.throws(() => createHarness({ config: { rules: [{ path: 'rel', preset: 'x' }] } }), /absolute/)
   assert.throws(() => createHarness({ config: { defaultOff: ['tdoc'] } }), /defaultOff/)
   assert.throws(() => createHarness({ config: { remember: 'yes' } }), /remember/)
+})
+
+test('DSH 0.3.0: works without ctx.tools.schemas() under native root (getAll)', async () => {
+  const harness = mpHarness({ toolsMode: 'native', modernProjections: true })
+  const { agent } = harness.createAgent('v3-native', { preset: 'mp-tools' })
+  const initial = await harness.call('GET', '/dsh-capability-scope/session?id=v3-native')
+  assert.equal(initial.status, 200)
+  assert.deepEqual(initial.payload.mcp.counts, { on: 3, total: 3 })
+  assert.equal(initial.payload.mcp.hiddenTools, 1)
+  const after = await harness.call('POST', '/dsh-capability-scope/session', { id: 'v3-native', mcpOff: ['mp-db'] })
+  assert.equal(after.status, 200)
+  assert.equal(harness.visibleTo(agent).some((toolName) => toolName.startsWith('mcp__mp-db__')), false)
+  // Descriptions of hidden preset tools are still read through the preset standing scope.
+  const mpDb = after.payload.mcp.servers.find((server) => server.serverName === 'mp-db')
+  assert.equal(mpDb.tools[0].description, 'about mcp__mp-db__query')
+})
+
+test('DSH 0.3.0: scopes MCP tools under PTC root where getAll() exposes only run_code', async () => {
+  const harness = mpHarness({ toolsMode: 'ptc', modernProjections: true })
+  const { agent } = harness.createAgent('v3-ptc', { preset: 'mp-tools' })
+  const initial = await harness.call('GET', '/dsh-capability-scope/session?id=v3-ptc')
+  assert.equal(initial.status, 200)
+  assert.equal(initial.payload.mcp.servers.find((server) => server.serverName === 'tdoc').tools.length, 4)
+  // 1 filesystem + 2 mp-db + 3 kept tdoc = 6 visible MCP tools.
+  assert.equal(initial.payload.mcp.visibleTools, 6)
+  const after = await harness.call('POST', '/dsh-capability-scope/session', { id: 'v3-ptc', mcpOff: ['tdoc'] })
+  assert.equal(after.status, 200)
+  assert.equal(after.payload.mcp.visibleTools, 3)
+  assert.equal(harness.visibleTo(agent).some((toolName) => toolName.startsWith('mcp__tdoc__')), false)
+  assert.match(harness.guards.get(agent)({ name: publicToolName('tdoc', 'get_content') }), /switched off/)
+})
+
+test('DSH 0.3.0: discovers mcpManager servers and disabled server rows', async () => {
+  const harness = createHarness({
+    toolsMode: 'native',
+    modernProjections: true,
+    profileServers: [
+      { disabled: true, options: { name: '@deepseek-ai/dsh-mcp-manager/server', config: { serverName: 'paused-row' } }, fiber: { state: 4 } },
+    ],
+    managedServers: [
+      { name: 'docs', configured: true, status: { state: 'connected', toolCount: 1, connectedAt: 1 } },
+      { name: 'auth-wait', configured: true, status: { state: 'waiting-authorization', reason: 'missing', lastError: 'login' } },
+      { name: 'booting', configured: true, status: { state: 'connecting', attempt: 0 } },
+      { name: 'broken', configured: true, status: { state: 'failed', reason: 'load', lastError: 'boom' } },
+      { name: 'off-entry', configured: true, status: { state: 'disabled' } },
+      { name: 'deleted-residue', configured: false, status: { state: 'failed', reason: 'cleanup', result: { closeConfirmed: false } } },
+    ],
+    presets: { standard: { plugins: [] } },
+  })
+  harness.addRootTool('mcp__docs__search')
+  const { agent } = harness.createAgent('mgr1')
+  const { payload } = await harness.call('GET', '/dsh-capability-scope/session?id=mgr1')
+  assert.deepEqual(
+    payload.mcp.servers.map((server) => [server.serverName, server.origin, server.enabled, server.state]),
+    [
+      ['auth-wait', 'profile', true, 'no-tools'],
+      ['booting', 'profile', true, 'starting'],
+      ['broken', 'profile', true, 'failed'],
+      ['docs', 'profile', true, 'connected'],
+      ['off-entry', 'profile', false, 'disabled'],
+      ['paused-row', 'profile', false, 'disabled'],
+    ],
+  )
+  await harness.call('POST', '/dsh-capability-scope/session', { id: 'mgr1', mcpOff: ['docs'] })
+  assert.equal(harness.visibleTo(agent).includes('mcp__docs__search'), false)
+  assert.match(harness.guards.get(agent)({ name: 'mcp__docs__search' }), /switched off/)
+})
+
+test('DSH 0.3.0: uses agentPresets.presetForSession and agents.turnBoundaryOf without deprecated stateOf', async () => {
+  const harness = mpHarness({
+    toolsMode: 'native',
+    modernProjections: true,
+    config: { rules: [{ path: WS, preset: 'mp-tools' }] },
+  })
+  harness.createAgent('m-blank')
+  await settle(10)
+  assert.deepEqual(harness.selected, [['m-blank', 'mp-tools']])
+  const { payload } = await harness.call('GET', '/dsh-capability-scope/session?id=m-blank')
+  assert.equal(payload.started, false)
+  await harness.call('POST', '/dsh-capability-scope/session', { id: 'm-blank', skillsOff: ['pdf'] })
+  assert.deepEqual(harness.emitted, [['agent-preset/selected', 'm-blank', 'mp-tools']])
+})
+
+test('DSH 0.3.0: HTTP route requires authentication and owner peer', async () => {
+  const harness = mpHarness({ toolsMode: 'native', modernProjections: true })
+  assert.equal(harness.routes[0].auth, 'required')
+  harness.createAgent('auth1', { preset: 'mp-tools' })
+  const viewer = { principal: { kind: 'viewer' } }
+  const owner = { principal: { kind: 'owner' } }
+  assert.equal((await harness.call('GET', '/dsh-capability-scope/session?id=auth1', undefined, viewer)).status, 403)
+  assert.equal((await harness.call('POST', '/dsh-capability-scope/session', { id: 'auth1', mcpOff: ['mp-db'] }, viewer)).status, 403)
+  assert.equal((await harness.call('GET', '/dsh-capability-scope/session?id=auth1', undefined, owner)).status, 200)
+})
+
+test('hot-attaches already running agents on mount and cleans up on plugin unload', async () => {
+  const harness = mpHarness({
+    toolsMode: 'native',
+    modernProjections: true,
+    config: { rules: [{ path: WS, preset: 'mp-tools' }], defaultOff: { mcp: ['mp-db'], skills: ['pdf'] } },
+    existingAgents: [['pre1', { preset: 'standard' }]],
+  })
+  const [{ agent, catalog }] = harness.preExisting
+  // Already running agents are not auto-switched to workspace rules.
+  await settle(10)
+  assert.deepEqual(harness.selected, [])
+  // Yet they are immediately visible to the panel and scoped by defaultOff.
+  const { payload } = await harness.call('GET', '/dsh-capability-scope/session?id=pre1')
+  assert.equal(payload.live, true)
+  assert.deepEqual(await catalog(), ['docx'])
+  // Unloading the plugin removes guards, restrictions, and shadows from live agents.
+  harness.disposePlugin()
+  assert.equal(harness.guards.has(agent), false)
+  assert.deepEqual(await catalog(), ['docx', 'pdf'])
+})
+
+test('package manifest declares compatibility with DSH 0.2.x and 0.3.x', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.engines.dsh, '>=0.2.0-rc.2 <0.4.0-0')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.0-rc.2 <0.4.0-0')
+  assert.equal(manifest.exports['./icon'], './icon.svg')
 })
 
 let failed = 0

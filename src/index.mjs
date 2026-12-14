@@ -5,8 +5,10 @@
 // with the agent preset last selected there.
 //
 //   MCP servers   — the roster is the profile's `@deepseek-ai/dsh-mcp-client`
-//                   rows (host Loader tree) plus the rows of the session's
-//                   preset. A switched-off server's tools are hidden with
+//                   rows (host Loader tree), the servers managed by
+//                   `ctx.mcpManager` (including `@deepseek-ai/dsh-mcp-manager/server`
+//                   rows), and the rows of the session's preset. A switched-off
+//                   server's tools are hidden with
 //                   `agent.ctx.tools.restrict({ deny })`, which masks tools the
 //                   agent inherits from the global layer AND from its preset's
 //                   scope, and its calls are refused by `agent.ctx.tools.guard()`
@@ -48,8 +50,11 @@ export const name = 'dsh-capability-scope'
 /** Without the tool registry there is nothing to scope. */
 export const inject = ['tools']
 
-/** Module name every MCP server row is an instance of, in either source. */
+/** Module name of standalone MCP client rows, in either source. */
 const MCP_CLIENT_MODULE = '@deepseek-ai/dsh-mcp-client'
+
+/** Module name of managed MCP server rows contributed to `ctx.mcpManager`. */
+const MCP_MANAGER_SERVER_MODULE = '@deepseek-ai/dsh-mcp-manager/server'
 
 /** Route prefix owned by this plugin; the browser half reads the same base. */
 const API_BASE = '/dsh-capability-scope'
@@ -229,11 +234,11 @@ function matchRule(rules, cwd) {
  * @property {unknown[] | undefined} toolFilter - the row's `toolFilter` config.
  */
 
-/** @returns {ServerRow[]} one row per mcp-client entry in a Loader tree. */
-function rowsOfTree(entries, origin) {
+/** @returns {ServerRow[]} one row per matching MCP entry in a Loader tree. */
+function rowsOfTree(entries, origin, modules = [MCP_CLIENT_MODULE]) {
   const rows = []
   for (const entry of entries) {
-    if (entry?.options?.group === true || entry?.options?.name !== MCP_CLIENT_MODULE) continue
+    if (entry?.options?.group === true || !modules.includes(entry?.options?.name)) continue
     const config = entry.fiber?.config ?? entry.options?.config
     if (typeof config?.serverName !== 'string') continue
     const state = entry.fiber?.state
@@ -248,7 +253,7 @@ function rowsOfTree(entries, origin) {
   return rows
 }
 
-/** @returns {ServerRow[]} mcp-client rows in a preset's declared plugin list. */
+/** @returns {ServerRow[]} MCP server rows in a preset's declared plugin list. */
 function rowsOfDeclaration(plugins, parentDisabled = false) {
   const rows = []
   for (const row of plugins ?? []) {
@@ -257,10 +262,39 @@ function rowsOfDeclaration(plugins, parentDisabled = false) {
       rows.push(...rowsOfDeclaration(row.config, disabled))
       continue
     }
-    if (row?.name !== MCP_CLIENT_MODULE || typeof row.config?.serverName !== 'string') continue
+    if ((row?.name !== MCP_CLIENT_MODULE && row?.name !== MCP_MANAGER_SERVER_MODULE) || typeof row.config?.serverName !== 'string') continue
     rows.push({ serverName: row.config.serverName, enabled: !disabled, phase: null, origin: 'preset', toolFilter: row.config.toolFilter })
   }
   return rows
+}
+
+/** Map an `mcpManager` runtime status to the `ServerRow` enablement and phase fields. */
+function managedStatus(status) {
+  const state = status?.state
+  if (state === 'disabled') return { enabled: false, phase: null }
+  if (state === 'failed') return { enabled: true, phase: 'failed' }
+  if (state === 'connecting' || state === 'reconnecting') return { enabled: true, phase: 'loading' }
+  if (state === 'connected' || state === 'waiting-credentials' || state === 'waiting-authorization') {
+    return { enabled: true, phase: 'active' }
+  }
+  return { enabled: true, phase: null }
+}
+
+/** @returns {ServerRow[]} one row per configured or registered server in `ctx.mcpManager`. */
+function managedRows(ctx) {
+  try {
+    const views = optionalService(ctx, 'mcpManager')?.list?.()
+    if (!Array.isArray(views)) return []
+    const rows = []
+    for (const view of views) {
+      if (view?.configured !== true || typeof view?.name !== 'string') continue
+      const { enabled, phase } = managedStatus(view.status)
+      rows.push({ serverName: view.name, enabled, phase, origin: 'profile', toolFilter: undefined })
+    }
+    return rows
+  } catch {
+    return []
+  }
 }
 
 /** @returns {any} a host service, or undefined while its provider is inactive. */
@@ -294,10 +328,13 @@ function readPreset(ctx, presetId) {
   try {
     const mount = record?.generation?.mount
     const tree = mount?.tree
-    rows = tree !== undefined ? rowsOfTree(tree.entries(), 'preset') : rowsOfDeclaration(record?.config?.plugins)
+    rows = tree !== undefined
+      ? rowsOfTree(tree.entries(), 'preset', [MCP_CLIENT_MODULE, MCP_MANAGER_SERVER_MODULE])
+      : rowsOfDeclaration(record?.config?.plugins)
     // The standing scope the preset's subtree registers under: a registry
     // read through it merges the preset's layer over the global one.
-    if (mount?.key !== null && typeof mount?.key === 'object') scopeKey = mount.key
+    const key = mount?.key ?? record?.generation?.key
+    if (key !== null && typeof key === 'object') scopeKey = key
   } catch {
     // An unreadable record means the registry changed its internals; see above.
     rows = []
@@ -332,6 +369,7 @@ function serverState(row, toolCount) {
  * @property {SessionState} state
  * @property {string[]} applied - the deny list currently installed, sorted.
  * @property {string | undefined} appliedPreset - the preset `applied` was computed under.
+ * @property {(() => void) | undefined} disposeEffect - removes the agent-scoped teardown hook.
  * @property {(() => void) | undefined} lift - removes the installed restriction.
  * @property {(() => void) | undefined} disposeGuard
  * @property {Map<string, () => void>} skillShadows - per hidden skill.
@@ -430,12 +468,45 @@ export function apply(ctx, rawConfig) {
     return agent.session.header?.agentPreset
   }
 
-  const projectedPreset = (agent) =>
-    optionalService(ctx, 'sessionProjections')?.stateOf?.(agent.session, 'agentPreset') ?? agent.session.header?.agentPreset
+  const projectedPreset = (agent) => {
+    const presets = optionalService(ctx, 'agentPresets')
+    if (typeof presets?.presetForSession === 'function') {
+      return presets.presetForSession(agent.session) ?? agent.session.header?.agentPreset
+    }
+    const projections = optionalService(ctx, 'sessionProjections')
+    if (typeof projections?.getProjections === 'function') {
+      return projections.getProjections(agent.session, ['agentPreset'])?.values?.agentPreset ?? agent.session.header?.agentPreset
+    }
+    return projections?.stateOf?.(agent.session, 'agentPreset') ?? agent.session.header?.agentPreset
+  }
 
   const isBlank = (session) => {
-    const boundary = optionalService(ctx, 'sessionProjections')?.stateOf?.(session, 'turnBoundary')
+    const agents = optionalService(ctx, 'agents')
+    const boundary = typeof agents?.turnBoundaryOf === 'function'
+      ? agents.turnBoundaryOf(session)
+      : optionalService(ctx, 'sessionProjections')?.stateOf?.(session, 'turnBoundary')
     return boundary === undefined || (boundary.openTurnStartSeq === null && boundary.lastTurn === 0)
+  }
+
+  /**
+   * Tool definitions visible to one scope (or the global layer when omitted).
+   *
+   * DSH 0.2.3-alpha.2 / 0.3.0 replaced `ctx.tools.schemas()` with root tool
+   * registries (`ctx.tools.getAll()`). Under a PTC root `getAll()` lists only
+   * `run_code`, while `ctx.tools.registrations.getAll()` (TypeScript-private,
+   * a plain field on `ToolsService`) returns the scoped registrations that both
+   * native and PTC roots consume — without failing when no root is mounted.
+   */
+  const listTools = (scope) => {
+    const tools = ctx.tools
+    try {
+      if (typeof tools.registrations?.getAll === 'function') return tools.registrations.getAll(scope)
+      if (typeof tools.getAll === 'function') return tools.getAll(scope)
+      if (typeof tools.schemas === 'function') return tools.schemas(scope)
+    } catch {
+      // `getAll()` throws ToolRegistryUnavailableError when no root is mounted.
+    }
+    return []
   }
 
   /**
@@ -478,12 +549,23 @@ export function apply(ctx, rawConfig) {
   // ── rosters and the visibility decision
 
   const profileRows = () => {
+    const rows = []
+    const add = (row) => {
+      if (!rows.some((existing) => existing.serverName === row.serverName)) rows.push(row)
+    }
+    let entries = []
     try {
-      return rowsOfTree(optionalService(ctx, 'loader')?.entries() ?? [], 'profile')
+      entries = optionalService(ctx, 'loader')?.entries() ?? []
     } catch {
       // A loader read racing a reload; the next read answers.
-      return []
     }
+    // Standalone mcp-client rows, then mcpManager's live server views (covering
+    // config.servers and active `@deepseek-ai/dsh-mcp-manager/server` rows with
+    // real connection status), then any disabled server rows not in the manager.
+    for (const row of rowsOfTree(entries, 'profile', [MCP_CLIENT_MODULE])) add(row)
+    for (const row of managedRows(ctx)) add(row)
+    for (const row of rowsOfTree(entries, 'profile', [MCP_MANAGER_SERVER_MODULE])) add(row)
+    return rows
   }
 
   /** Configured rows for one agent: profile first, then its preset; first declaration of a name wins. */
@@ -516,14 +598,19 @@ export function apply(ctx, rawConfig) {
 
   /**
    * Every tool name the agent could see unrestricted. A restricted name is
-   * absent from `schemas(agent)`, so the applied deny list stands in for it —
+   * absent from `listTools(agent)`, so the applied deny list stands in for it —
    * but only under the preset it was computed for: another preset may not
    * provide those tools at all.
    */
   const inheritedNames = (entry) => {
-    const names = new Set(entry.appliedPreset === presetIdOf(entry.agent) ? entry.applied : [])
-    for (const schema of ctx.tools.schemas()) names.add(schema.name)
-    for (const schema of ctx.tools.schemas(entry.agent)) names.add(schema.name)
+    const presetId = presetIdOf(entry.agent)
+    const names = new Set(entry.appliedPreset === presetId ? entry.applied : [])
+    for (const tool of listTools()) names.add(tool.name)
+    for (const tool of listTools(entry.agent)) names.add(tool.name)
+    const presetScope = readPreset(ctx, presetId)?.scopeKey
+    if (presetScope !== undefined) {
+      for (const tool of listTools(presetScope)) names.add(tool.name)
+    }
     return names
   }
 
@@ -599,7 +686,7 @@ export function apply(ctx, rawConfig) {
         } catch (error) {
           // restrict() rejects a name the scope no longer inherits (a server
           // unloaded between the read and this call); retry with what is live.
-          const present = new Set([...ctx.tools.schemas(), ...ctx.tools.schemas(entry.agent)].map((schema) => schema.name))
+          const present = new Set([...listTools(), ...listTools(entry.agent)].map((tool) => tool.name))
           const narrowed = desired.filter((toolName) => present.has(toolName))
           if (narrowed.length === 0) return
           entry.lift = entry.agent.ctx.tools.restrict({ deny: narrowed })
@@ -808,40 +895,60 @@ export function apply(ctx, rawConfig) {
     }, 0))
   }
 
-  // `agent/created` is awaited while the session is published: nothing here may throw.
-  ctx.on('agent/created', (payload) => {
-    const agent = payload?.agent
+  const detachEntry = (entry) => {
+    const sessionId = entry.agent.session.id
+    if (live.get(sessionId) === entry) live.delete(sessionId)
+    const disposeEffect = entry.disposeEffect
+    entry.disposeEffect = undefined
+    disposeEffect?.()
+    entry.lift?.()
+    entry.disposeGuard?.()
+    for (const dispose of [...entry.skillShadows.values(), ...entry.promptShadows.values()]) dispose()
+    entry.resourceListShadow?.()
+    entry.lift = entry.disposeGuard = entry.resourceListShadow = undefined
+    entry.skillShadows.clear()
+    entry.promptShadows.clear()
+  }
+
+  const attachAgent = (agent, { existing = false } = {}) => {
     if (agent?.session === undefined) return
+    const sessionId = agent.session.id
+    if (live.get(sessionId)?.agent === agent) return
     try {
       const header = agent.session.header ?? {}
       const cwd = typeof header.cwd === 'string' ? header.cwd : undefined
       const topLevel = header.parentSession === undefined && header.origin !== 'subagent' && header.isSeeded !== true
-      const sessionId = agent.session.id
       /** @type {SessionEntry} */
       const entry = {
         agent, cwd, topLevel, state: initialState(agent, cwd),
-        applied: [], appliedPreset: undefined, lift: undefined, disposeGuard: undefined,
+        applied: [], appliedPreset: undefined, disposeEffect: undefined, lift: undefined, disposeGuard: undefined,
         skillShadows: new Map(), promptShadows: new Map(), resourceListShadow: undefined,
         seenSkills: new Map(),
       }
       live.set(sessionId, entry)
-      agent.ctx.effect(() => () => {
-        live.delete(sessionId)
-        entry.lift?.()
-        entry.disposeGuard?.()
-        for (const dispose of [...entry.skillShadows.values(), ...entry.promptShadows.values()]) dispose()
-        entry.resourceListShadow?.()
-        entry.lift = entry.disposeGuard = entry.resourceListShadow = undefined
-        entry.skillShadows.clear()
-        entry.promptShadows.clear()
+      entry.disposeEffect = agent.ctx.effect(() => () => {
+        entry.disposeEffect = undefined
+        detachEntry(entry)
       }, `${name}.session`)
       installGuard(entry)
       refreshAll(entry)
-      if (topLevel && cwd !== undefined) choosePreset(agent, cwd)
+      if (!existing && topLevel && cwd !== undefined) choosePreset(agent, cwd)
     } catch (error) {
       log('error', `session ${agent.session.id}: setup failed: ${error instanceof Error ? error.stack : String(error)}`)
     }
-  })
+  }
+
+  // `agent/created` is awaited while the session is published: nothing here may throw.
+  ctx.on('agent/created', (payload) => { attachAgent(payload?.agent) })
+
+  ctx.effect(() => () => {
+    for (const entry of [...live.values()]) detachEntry(entry)
+  }, `${name}.live`)
+
+  // Attach agents already running when this plugin activates or hot-reloads.
+  for (const agent of optionalService(ctx, 'agents')?.list?.() ?? []) {
+    attachAgent(agent, { existing: true })
+  }
 
   ctx.on('agent-preset/selected', (sessionId, agentPreset) => {
     if (reannouncing) return
@@ -984,8 +1091,9 @@ export function apply(ctx, rawConfig) {
     const rows = [...policy.rows]
     const known = rows.map((row) => row.serverName)
     const descriptions = new Map()
-    for (const schema of [...ctx.tools.schemas(), ...ctx.tools.schemas(agent)]) {
-      if (typeof schema.description === 'string') descriptions.set(schema.name, schema.description)
+    const presetScope = readPreset(ctx, presetIdOf(agent))?.scopeKey
+    for (const tool of [...listTools(), ...listTools(agent), ...(presetScope === undefined ? [] : listTools(presetScope))]) {
+      if (typeof tool.description === 'string') descriptions.set(tool.name, tool.description)
     }
     const toolsByServer = new Map()
     for (const toolName of inheritedNames(entry)) {
@@ -1038,7 +1146,7 @@ export function apply(ctx, rawConfig) {
       mcp: {
         servers,
         counts: { on: enabled.filter((server) => server.on).length, total: enabled.length },
-        visibleTools: ctx.tools.schemas(agent).filter((schema) => schema.name.startsWith(MCP_TOOL_PREFIX)).length,
+        visibleTools: listTools(agent).filter((tool) => tool.name.startsWith(MCP_TOOL_PREFIX)).length,
         hiddenTools: entry.applied.length,
       },
       skills: {
@@ -1066,11 +1174,15 @@ export function apply(ctx, rawConfig) {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'prefix',
       path: API_BASE,
-      handler: async (req, res) => {
+      auth: 'required',
+      handler: async (req, res, peer) => {
         const send = (status, payload) => {
           const body = Buffer.from(JSON.stringify(payload), 'utf8')
           res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, 'cache-control': 'no-store' })
           res.end(body)
+        }
+        if (peer !== undefined && peer.principal?.kind !== 'owner') {
+          return send(403, { error: 'owner access required' })
         }
         const url = new URL(req.url ?? '/', 'http://localhost')
         const route = url.pathname.slice(API_BASE.length) || '/'

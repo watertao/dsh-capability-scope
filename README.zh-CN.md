@@ -8,7 +8,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-capability-scope.svg)](https://www.npmjs.com/package/dsh-capability-scope)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-0.2.x-2563eb.svg)](#兼容性)
+[![DSH](https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x-2563eb.svg)](#兼容性)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 ## 功能
 
-- **MCP 服务器开关**：列出 profile 与当前 agent preset 里的全部 MCP 服务器，带连接状态与来源标签。关闭的服务器对本会话隐藏全部工具、拒绝调用，并从系统提示里移除它的说明。只做减法，不会停止服务器进程，也不影响其他会话。
+- **MCP 服务器开关**：列出 profile（包括独立的 `@deepseek-ai/dsh-mcp-client` 行以及由 `ctx.mcpManager` / `@deepseek-ai/dsh-mcp-manager/server` 托管的服务器）与当前 agent preset 里的全部 MCP 服务器，带连接状态与来源标签。关闭的服务器对本会话隐藏全部工具（同时支持 Native 与 PTC 模式）、拒绝调用，并从系统提示里移除它的说明。只做减法，不会停止服务器进程，也不影响其他会话。
 - **MCP 工具过滤**：点进某个服务器，逐个勾选要保留的工具。没有勾选过时沿用该服务器配置里的 `toolFilter`；服务器之后新增的工具默认隐藏，直到你勾选它。
 - **Skill 开关**：关闭的 Skill 从模型的技能目录、`skill` 工具和输入框 `/` 菜单里一起消失，仅对本会话生效。面板里显示每个 Skill 的来源（如 `project-dsh`、`user-dsh`、`bundled`）、描述和所在目录。
 - **按工作区记忆**：面板上的每次改动都会记为该目录的默认值，下次在同一目录新建会话时自动沿用。
@@ -33,13 +33,13 @@
 
 ## 安装
 
-需要 DSH 0.2.x，Web 或 Desktop profile。该命令从 npm 安装本包：
+需要 DSH 0.2.x 或 0.3.x，Web 或 Desktop profile。该命令从 npm 安装本包：
 
 ```sh
 dsh plugin --profile web add dsh-capability-scope
 ```
 
-重启 DSH 后，输入框底部（权限模式按钮右侧）会出现 `MCP` 和 `Skill` 两个按钮。Desktop 把 `web` 换成 `desktop`。
+重启 DSH（或在 HMR 下启用后即刻生效，插件会自动附着到当前已运行的会话）。输入框底部（权限模式按钮右侧）会出现 `MCP` 和 `Skill` 两个按钮。Desktop 把 `web` 换成 `desktop`。
 
 在 headless 等没有 Web UI 的 profile 里也可以安装：此时没有面板，但目录记忆和 `defaultOff` 照常生效。
 
@@ -117,16 +117,25 @@ dsh plugin --profile web add dsh-capability-scope
 | 记忆 | profile 目录下的 `.capability-scope.json`，按目录保存 preset、关闭列表、工具白名单，以及被关闭 Skill 的描述、目录和来源（Skill 关闭后无法再从会话视图读到这些信息） |
 
 面板通过 `GET /dsh-capability-scope/session?id=<sessionId>` 读取状态，通过 `POST /dsh-capability-scope/session`（body 带 `id` 和 `mcpOff` / `skillsOff` / `filter` 之一）写入。
+路由显式声明 `auth: 'required'` 并要求 `owner` Peer 访问（对 LiveShare 观看者等非 owner Peer 返回 `403`）。
 
 ## 兼容性
 
-在 DSH **0.2.0-rc.2** 和 **0.2.2-rc.2** 上开发和测试，`peerDependencies` 声明为 `>=0.2.0-rc.2 <0.3.0-0`，超出范围时 `dsh plugin add` 会拒绝安装。Node.js ≥ 20。
+在 DSH **0.2.0-rc.2**、**0.2.2-rc.2** 和 **0.3.0-rc.1** 上开发和测试，`engines.dsh` 与 `peerDependencies` 均声明为 `>=0.2.0-rc.2 <0.4.0-0`（DSH 0.3.0 以 `engines.dsh` 为准），超出范围时 `dsh plugin add` 会拒绝安装。插件本身零运行时依赖，支持 Node.js ≥ 20（DSH 0.3.0 宿主本身要求 Node.js 24.22.3+ 或 26.13.1+）。
 
-浏览器半边用 CSS 锚点定位（`anchor-name` / `position-anchor` / `anchor()`）摆放面板，不依赖平台的 JavaScript 定位钩子，所以同一份 bundle 在两条线上都能用：DSH 0.2.2 已从 `@deepseek-ai/dsh-client-ui-primitives` 移除 `useAnchoredPosition`。
+### DSH 0.2.x → 0.3.0 适配说明
 
-插件读取了宿主的几处内部接口：`agentPresets.definitions`（读 preset 的 MCP 行和作用域）、`agentPresets.serviceFor / composedPreset / select / defaultId`、`ctx.tools.schemas / restrict / guard`、`skills.register / snapshot`、`sessionProjections.stateOf`、`mcpResources.layers`。这些接口变化时插件会降级，而不是挂载失败：
+- **根工具注册表（0.2.3-alpha.2 / 0.3.0 移除 `ctx.tools.schemas()`）**：DSH 0.3.0 用根工具注册表与 `ctx.tools.getAll()` 取代了 `ctx.tools.schemas()`。在 PTC 根注册表下 `getAll()` 只暴露 `run_code`，因此插件优先读取 `ctx.tools.registrations.getAll()`（Native 与 PTC 根注册表共同消费的作用域注册项），依次降级到 `ctx.tools.getAll()` 与 0.2.x 的 `ctx.tools.schemas()`，在 Native、PTC 与 0.2.x 下均可正常识别与裁剪 MCP 工具。
+- **MCP Manager（`@deepseek-ai/dsh-mcp-manager`）**：除了独立的 `@deepseek-ai/dsh-mcp-client` 行，服务器清单现在还会读取 `ctx.mcpManager.list()`（涵盖设置 / Connectors 页托管的服务器以及活跃的 `@deepseek-ai/dsh-mcp-manager/server` 行）与 Loader 树中被禁用的 server 行。
+- **会话投影读取**：优先调用 DSH 0.3.0 正式提供的 `agentPresets.presetForSession()` 和 `agents.turnBoundaryOf()`，不再触发已废弃的 `sessionProjections.stateOf()` 警告，并在旧版本自动回退。
+- **路由鉴权与 LiveShare 隔离**：`/dsh-capability-scope/*` 显式声明 `auth: 'required'` 并校验 `peer.principal.kind === 'owner'`，阻止非 owner Peer 访问或修改会话配置。
+- **React 19、动态化 UI 包与 list slot 行根**：浏览器半边不使用已移除的 React 18 API，沿用 CSS 锚点定位（`anchor-name` / `position-anchor` / `anchor()`，适配 DSH 0.2.2 移除 `useAnchoredPosition`），样式仅依赖自身类名、不受 `[data-slot-item]` 包裹层影响，同一份 bundle 跨 0.2.x 与 0.3.x 通用。
+- **热重载与已有会话**：在运行中的宿主里启用或热重载插件时，自动附着到 `ctx.agents.list()` 中已有的会话（不改动其 preset）；卸载插件时干净清理所有工具限制、守卫、Skill 影子与系统提示影子。
+
+插件读取了宿主的几处内部接口：`ctx.tools.registrations`（用于 PTC 模式下读取工具）、`agentPresets.definitions`（读 preset 的 MCP 行和作用域）、`agentPresets.serviceFor / composedPreset / presetForSession / select / defaultId`、`ctx.tools.getAll / schemas / restrict / guard`、`mcpManager.list`、`agents.list / turnBoundaryOf`、`skills.register / snapshot`、`sessionProjections.getProjections / stateOf`、`mcpResources.layers`。这些接口变化时插件会降级，而不是挂载失败：
 
 - `definitions` 不可读：preset 里的服务器显示为「未登记」，不显示连接状态；工具仍按名字归到对应服务器。
+- PTC 模式下 `ctx.tools.registrations` 不可读：降级到 `ctx.tools.getAll()`，隐藏在 `run_code` 下的 MCP 绑定无法直接枚举。
 - 宿主不再在 `agent-preset/selected` 时丢弃 Skill 缓存：Skill 开关仍然生效，只是 `/` 菜单要到新会话才更新。
 
 ## 开发
