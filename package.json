@@ -1,6 +1,6 @@
 {
   "name": "dsh-capability-scope",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "DeepSeek Harness plugin: switch MCP servers, MCP tools, and skills per session from the composer, and remember them (with the agent preset) per workspace directory.",
   "keywords": [
     "deepseek-harness",
@@ -57,7 +57,7 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.4.0-0"
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.5.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-tools": {
@@ -66,13 +66,13 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
+    "dsh": ">=0.2.0-rc.2 <0.5.0-0"
   },
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
-    "test": "node test/smoke.mjs",
+    "test": "node test/smoke.mjs && node test/client.mjs",
     "pack:check": "npm pack --dry-run",
     "prepublishOnly": "npm test"
   }

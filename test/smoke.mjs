@@ -201,11 +201,15 @@ function createHarness({
     inject: (_deps, callback) => callback({ ...ctx, webServer: { register: (route) => { routes.push(route); return () => {} } } }),
   }
 
-  const buildAgent = (id, { preset = 'standard', cwd = WS, header = {}, turns = 0, creating } = {}) => {
+  const buildAgent = (id, { preset = 'standard', cwd = WS, header = {}, turns = 0, creating, unrecorded = false } = {}) => {
     // `creating` holds the host's creation transaction open until it resolves.
-    const agent = { id, session: { id, header: { cwd, agentPreset: preset, ...header } }, whenIdle: () => creating ?? Promise.resolve() }
+    // `unrecorded` is the DSH 0.3.0 shape of a GUI-created blank: no
+    // `header.agentPreset` and a null `agentPreset` projection until its first
+    // turn, while the agent runs under the default composition (`preset`).
+    const recorded = unrecorded ? undefined : preset
+    const agent = { id, session: { id, header: { cwd, ...(recorded === undefined ? {} : { agentPreset: recorded }), ...header } }, whenIdle: () => creating ?? Promise.resolve() }
     agentPreset.set(agent, preset)
-    projections.set(id, { turnBoundary: { openTurnStartSeq: null, lastTurn: turns }, agentPreset: preset })
+    projections.set(id, { turnBoundary: { openTurnStartSeq: null, lastTurn: turns }, agentPreset: recorded ?? null })
     const layer = new Map()
     agentSkillLayers.set(agent, layer)
     agentSections.set(agent, new Map())
@@ -519,6 +523,17 @@ test('the directory preset is selected only after the host finishes creating the
   assert.deepEqual(harness.selected, [['c1', 'mp-tools']])
 })
 
+test('DSH 0.3.0: a blank without a recorded preset (no header.agentPreset) still takes the directory preset', async () => {
+  const harness = mpHarness({ modernProjections: true, config: { rules: [{ path: WS, preset: 'mp-tools' }] } })
+  harness.createAgent('u1', { unrecorded: true })
+  await settle(10)
+  assert.deepEqual(harness.selected, [['u1', 'mp-tools']])
+  // A started unrecorded blank is still left alone.
+  harness.createAgent('u2', { unrecorded: true, turns: 1 })
+  await settle(10)
+  assert.deepEqual(harness.selected.map(([id]) => id), ['u1'])
+})
+
 test('switching presets drops servers hidden under the previous preset from the view', async () => {
   const harness = mpHarness()
   const { agent } = harness.createAgent('w1', { preset: 'mp-tools' })
@@ -661,6 +676,16 @@ test('invalid config fails at load', () => {
   assert.throws(() => createHarness({ config: { rules: [{ path: 'rel', preset: 'x' }] } }), /absolute/)
   assert.throws(() => createHarness({ config: { defaultOff: ['tdoc'] } }), /defaultOff/)
   assert.throws(() => createHarness({ config: { remember: 'yes' } }), /remember/)
+  assert.throws(() => createHarness({ config: { group: 'yes' } }), /group/)
+})
+
+test('group: on by default, `group: false` reaches the view for the browser half to obey', async () => {
+  const on = mpHarness()
+  on.createAgent('g-on', { preset: 'mp-tools' })
+  assert.equal((await on.call('GET', '/dsh-capability-scope/session?id=g-on')).payload.group, true)
+  const off = mpHarness({ config: { group: false } })
+  off.createAgent('g-off', { preset: 'mp-tools' })
+  assert.equal((await off.call('GET', '/dsh-capability-scope/session?id=g-off')).payload.group, false)
 })
 
 test('DSH 0.3.0: works without ctx.tools.schemas() under native root (getAll)', async () => {
@@ -776,10 +801,10 @@ test('hot-attaches already running agents on mount and cleans up on plugin unloa
   assert.deepEqual(await catalog(), ['docx', 'pdf'])
 })
 
-test('package manifest declares compatibility with DSH 0.2.x and 0.3.x', () => {
+test('package manifest declares compatibility with DSH 0.2.x, 0.3.x and 0.4.x', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.equal(manifest.engines.dsh, '>=0.2.0-rc.2 <0.4.0-0')
-  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.0-rc.2 <0.4.0-0')
+  assert.equal(manifest.engines.dsh, '>=0.2.0-rc.2 <0.5.0-0')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/dsh-tools'], '>=0.2.0-rc.2 <0.5.0-0')
   assert.equal(manifest.exports['./icon'], './icon.svg')
 })
 

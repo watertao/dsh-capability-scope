@@ -8,7 +8,7 @@
 
 [![npm](https://img.shields.io/npm/v/dsh-capability-scope.svg)](https://www.npmjs.com/package/dsh-capability-scope)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![DSH](https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x-2563eb.svg)](#compatibility)
+[![DSH](https://img.shields.io/badge/DSH-0.2.x%20%7C%200.3.x%20%7C%200.4.x-2563eb.svg)](#compatibility)
 
 </div>
 
@@ -24,6 +24,7 @@ A profile tends to carry many MCP servers and skills, while a given project or s
 - **Per-workspace memory**: every panel change is remembered as that directory's default, and the next session opened there starts the same way.
 - **Preset per directory**: a blank session opened in a directory switches to the agent preset last selected there, or to the one your `rules` name.
 - **Locked mode**: with `locked: true` the panel is read-only and the configuration alone decides, for centrally managed deployments.
+- **Grouped by source**: once a list grows, the source capsule beside each name becomes its group's title — skills by `source` (`project-dsh` / `project-agents` / `custom` / `user-dsh` / `user-agents` / `bundled`, then `runtime` and any other source), servers by `origin` (`profile` / `preset` / `unlisted`). An empty group never renders; one group alone is a flat list; a search flattens the list and puts the capsule back on every row. Headers collapse on click (remembered per panel kind) and carry a tri-state box that switches the whole group in one request.
 
 ## Screenshots
 
@@ -33,7 +34,7 @@ A profile tends to carry many MCP servers and skills, while a given project or s
 
 ## Install
 
-Requires DSH 0.2.x or 0.3.x with the Web or Desktop profile. The command installs the
+Requires DSH 0.2.x, 0.3.x, or 0.4.x with the Web or Desktop profile. The command installs the
 package from npm:
 
 ```sh
@@ -62,15 +63,17 @@ Insert a row by absolute path in the profile's `cordis.patch.yml` (`$DSH_HOME/pr
 **MCP panel**
 
 - One row per server: state dot, name, origin tag (`profile` / `preset` / `unlisted`), and the kept/total tool count in parentheses, or the state when the server cannot serve tools.
+- With two or more origins the list is grouped: the header is that origin capsule, followed by `on/total` and a tri-state box (empty → all on, mixed → all on, all on → all off; a disabled configuration row counts in the total but is never flipped). Click the header to collapse or expand; headers stick to the top while the body scrolls.
 - Click `›` to open the server's tools and tick the ones to keep; **Reset** returns to the configured `toolFilter`.
 - **All on / All off** at the bottom act only on the rows the filter shows; **Back to default** returns to `defaultOff`.
 
 **Skill panel**
 
 - Three lines per skill: name with source tag, description, and folder (home shortened to `~`; runtime skills have none). Hover for the full text.
+- With two or more sources the list is grouped by the same rules as the MCP panel; rows keep their alphabetical order inside a group.
 - Switched-off skills stay listed, so they are one click away.
 
-Lists longer than 13 rows get a filter box under the title: MCP matches server names; skills match name, description, folder, and source.
+Lists longer than 13 rows get a filter box under the title: MCP matches server names; skills match name, description, folder, and source. A query flattens the list (no headers, the capsule back on each row); clearing it restores the groups.
 
 > [!NOTE]
 > Changing a session that has already started changes the tools or skills the model sees, which invalidates the prompt cache and makes the next request cost more. Set things up before the first message when you can.
@@ -97,6 +100,7 @@ Every key is optional. To change one, override the row by id in the profile's ow
 | `defaultOff.skills` | `[]` | Skills off by default in directories with no memory |
 | `remember` | `true` | Remember panel changes and preset picks per directory. When off, changes last for the session only |
 | `locked` | `false` | Read-only panel: writes answer 403 and directory memory is neither read nor written (`remember` counts as `false`). MCP tools follow `toolFilter`, switches follow `defaultOff` |
+| `group` | `true` | Group rows by the source capsule they already carry (skills by `source`, servers by `origin`). `false` restores the flat lists |
 | `enforceGuard` | `true` | Besides hiding, also refuse calls to hidden tools |
 | `memoryPath` | `.capability-scope.json` in the profile directory | Memory file; must be absolute |
 | `echoToConsole` | `true` | Mirror diagnostics to stdout / stderr |
@@ -115,6 +119,7 @@ A few rules:
 | Drop server instructions | Empty same-name `mcp:<server>` prompt sections in the session layer, plus a restated `mcp-resource-servers` section |
 | Switch off a skill | A same-name shadow skill in the session layer that neither model nor user can invoke; the skill registry merges nearest layer last, so the shadow wins |
 | Refresh the `/` menu | After a skill switch, re-emit `agent-preset/selected` for the session's current preset so browsers drop its skill cache. Nothing is appended to the session and it is not remembered as the directory's preset |
+| Grouping | Browser half only: the `GET /session` payload already carries `skill.source` and `server.origin`, and the panel groups by them. Empty groups cannot exist by construction; collapsed headers live in `localStorage`; the host half does not change |
 | Memory | `.capability-scope.json` in the profile directory: per directory, the preset, off lists, tool allow-lists, and the description, folder, and source of switched-off skills (which the session's own view can no longer show) |
 
 The panel reads with `GET /dsh-capability-scope/session?id=<sessionId>` and writes with `POST /dsh-capability-scope/session` (body: `id` plus one of `mcpOff` / `skillsOff` / `filter`).
@@ -122,7 +127,12 @@ The route requires authentication (`auth: 'required'`) and allows only owner pee
 
 ## Compatibility
 
-Developed and tested on DSH **0.2.0-rc.2**, **0.2.2-rc.2**, and **0.3.0-rc.1**. Both `engines.dsh` and `peerDependencies` declare `>=0.2.0-rc.2 <0.4.0-0` (DSH 0.3.0 evaluates `engines.dsh` first), so `dsh plugin add` refuses unsupported runtimes. Plugin code itself has zero runtime dependencies and supports Node.js ≥ 20 (DSH 0.3.0 itself requires Node.js 24.22.3+ or 26.13.1+).
+Developed and tested on DSH **0.2.0-rc.2**, **0.2.2-rc.2**, **0.3.0-rc.1**, and **0.4.0-rc.1**. Both `engines.dsh` and `peerDependencies` declare `>=0.2.0-rc.2 <0.5.0-0` (DSH 0.3.0+ evaluates `engines.dsh` first), so `dsh plugin add` refuses unsupported runtimes. Plugin code itself has zero runtime dependencies and supports Node.js ≥ 20 (DSH 0.4.0 itself requires Node.js 24.22.3+ or 26.13.1+).
+
+### Notes on DSH 0.3.x → 0.4.0 changes
+
+- **Version declaration**: DSH 0.4.0 still checks `engines.dsh` before loading a bundle, so the old `<0.4.0-0` upper bound made `0.4.0-rc.1` reject the bundle as `incompatible-version`. The range is now `<0.5.0-0`, covering both the `0.4.0-rc.1` prerelease and the `0.4.0` release.
+- **API check**: against the DSH 0.4.0 upgrade guides and source, the host APIs used here (`ctx.tools` registrations / `restrict` / `guard`, `agent/created`, `agentPresets`, `skills`, `systemPrompt`, `webServer`) and the client APIs (`conversation.input.left` slot, `locale.register`, `ModuleLoader`, UI primitives, and theme tokens) are unchanged. No host or browser logic change was needed; the same code keeps working on 0.2.x–0.4.x.
 
 ### Notes on DSH 0.2.x → 0.3.0 changes
 
@@ -130,7 +140,7 @@ Developed and tested on DSH **0.2.0-rc.2**, **0.2.2-rc.2**, and **0.3.0-rc.1**. 
 - **MCP Manager (`@deepseek-ai/dsh-mcp-manager`)**: in addition to standalone `@deepseek-ai/dsh-mcp-client` rows, the server roster now reads `ctx.mcpManager.list()` (covering Servers configured in Settings / Connectors and active `@deepseek-ai/dsh-mcp-manager/server` rows) plus disabled server rows in the Loader tree.
 - **Session projections**: reads `agentPresets.presetForSession()` and `agents.turnBoundaryOf()` when available, avoiding the deprecated `sessionProjections.stateOf()` warning in DSH 0.3.0 while falling back cleanly on 0.2.x.
 - **Route authentication & LiveShare safety**: `/dsh-capability-scope/*` declares `auth: 'required'` and requires an `owner` peer.
-- **React 19, dynamic UI packages, and list slot item roots**: the browser half uses no removed React 18 APIs, relies on CSS anchor positioning (`anchor-name` / `position-anchor` / `anchor()`, introduced after DSH 0.2.2 removed `useAnchoredPosition`), and uses only self-owned classes unaffected by `[data-slot-item]` wrappers, so the same bundle works across 0.2.x and 0.3.x.
+- **React 19, dynamic UI packages, and list slot item roots**: the browser half uses no removed React 18 APIs, relies on CSS anchor positioning (`anchor-name` / `position-anchor` / `anchor()`, introduced after DSH 0.2.2 removed `useAnchoredPosition`), and uses only self-owned classes unaffected by `[data-slot-item]` wrappers, so the same bundle works across 0.2.x–0.4.x.
 - **Hot reload & live sessions**: when enabled or hot-reloaded in a running host, the plugin attaches to already-live sessions from `ctx.agents.list()` (without switching their preset) and removes its restrictions, guards, and shadows cleanly on unload.
 
 The plugin reads several host internals: `ctx.tools.registrations` (for PTC tool discovery), `agentPresets.definitions` (preset MCP rows and scope), `agentPresets.serviceFor / composedPreset / presetForSession / select / defaultId`, `ctx.tools.getAll / schemas / restrict / guard`, `mcpManager.list`, `agents.list / turnBoundaryOf`, `skills.register / snapshot`, `sessionProjections.getProjections / stateOf`, and `mcpResources.layers`. When they change, it degrades instead of failing to mount:
@@ -142,7 +152,7 @@ The plugin reads several host internals: `ctx.tools.registrations` (for PTC tool
 ## Development
 
 ```sh
-npm test          # smoke tests against a fake host; no dependencies to install
+npm test          # smoke tests against a fake host + unit tests for the browser half's grouping; no dependencies to install
 npm run pack:check
 ```
 
@@ -151,6 +161,7 @@ npm run pack:check
 | `src/index.mjs` | Host half: session state, tool restriction, shadow skills, preset choice, HTTP API |
 | `src/memory.mjs` | Workspace memory file |
 | `src/names.mjs` | MCP public tool names and `toolFilter` matching (same rules as `dsh-mcp-client`, locked by `test/golden-names.json`) |
+| `test/client.mjs` | Unit tests for the browser half's grouping rules (`groupRows` / `partition`) |
 | `lib/client.js` | Browser half: composer buttons and panels (no build step) |
 | `cordis.patch.yml` | Bundle patch used by `dsh plugin add` |
 

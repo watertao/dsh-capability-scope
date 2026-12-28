@@ -150,6 +150,7 @@ function skillMeta(skill) {
  * @property {{ mcp: string[], skills: string[] }} defaultOff - off lists for a directory with no memory.
  * @property {boolean} locked - the panel shows the tool surface but cannot change it; directory memory is neither read nor written.
  * @property {boolean} remember - record panel edits and preset selections per directory.
+ * @property {boolean} group - group the panel's rows by the capsule each already carries (a skill's source, a server's origin).
  * @property {string | undefined} memoryPath - the memory document; undefined when nothing is remembered.
  * @property {boolean} enforceGuard - also refuse calls to hidden tools.
  * @property {boolean} echoToConsole - mirror diagnostics to stdout/stderr.
@@ -206,6 +207,7 @@ function resolveConfig(ctx, raw) {
     defaultOff: { mcp: names(defaultOff.mcp, 'defaultOff.mcp'), skills: names(defaultOff.skills, 'defaultOff.skills') },
     locked,
     remember,
+    group: bool('group', true),
     memoryPath: !remember ? undefined : memoryPath === '' ? join(profileDir(ctx), MEMORY_FILENAME) : canonical(memoryPath),
     enforceGuard: bool('enforceGuard', true),
     echoToConsole: bool('echoToConsole', true),
@@ -874,7 +876,12 @@ export function apply(ctx, rawConfig) {
     const current = projectedPreset(agent)
     if (current === target) return
     // Explicitly requested (Creator mode's `cordis`), or already picked by hand.
-    if (header.agentPreset !== registry.defaultId || current !== header.agentPreset) return
+    // DSH 0.3.0 leaves a GUI-created blank "unrecorded" — no `header.agentPreset`
+    // and a null projection — until its first turn, where 0.2.x wrote the default
+    // preset there. Both mean nobody picked a preset, so only a recorded,
+    // non-default preset counts as an explicit request.
+    const requested = header.agentPreset !== undefined && header.agentPreset !== registry.defaultId
+    if (requested || current !== header.agentPreset) return
     if (!isBlank(agent.session)) return
     // `agent/created` runs inside the host's creation transaction: a switch
     // there re-parents the agent's scope while later listeners still install
@@ -1139,6 +1146,7 @@ export function apply(ctx, rawConfig) {
       sessionId,
       live: true,
       locked: config.locked,
+      group: config.group,
       started: !isBlank(agent.session),
       cwd: entry.cwd ?? null,
       remembered: config.remember && entry.topLevel && entry.cwd !== undefined,
